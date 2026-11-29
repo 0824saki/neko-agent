@@ -2,7 +2,6 @@ package com.nekoagent.llm;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import com.nekoagent.tool.Tool;
 
 import java.net.URI;
 import java.net.http.HttpClient;
@@ -14,19 +13,22 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.function.Consumer;
+import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 /**
  * 调用「OpenAI 兼容」接口的客户端。
  *
- * <h2>和上一版相比多了什么</h2>
- * <ul>
- *   <li>请求里可以带 {@code tools}（工具清单）</li>
- *   <li>响应里可以解析 {@code tool_calls}（模型的工具调用申请）</li>
- * </ul>
+ * <h2>为什么这样设计</h2>
+ * DeepSeek、通义千问、智谱、本地 vLLM、甚至 OpenAI 自己，
+ * 都提供格式几乎一样的 {@code POST /chat/completions} 接口。
+ * 所以写一份实现，就能接大多数模型，只改 {@code baseUrl} 和 {@code model}。
  *
- * <p>注意：这个类<b>不执行工具</b>。它只负责"把申请拿回来"，
- * 真正执行工具、把结果回填，是上层 harness 的职责。
+ * <h2>两种调用方式</h2>
+ * <ul>
+ *   <li>{@link #chat}       —— 非流式，等全部生成完一次性返回</li>
+ *   <li>{@link #chatStream} —— 流式（SSE），每生成一段就回调</li>
+ * </ul>
  */
 public class OpenAiCompatibleClient implements LlmClient {
 
@@ -46,38 +48,29 @@ public class OpenAiCompatibleClient implements LlmClient {
                 .build();
     }
 
+    // ================================================================
+    // 非流式
+    // ================================================================
     @Override
-    public LlmResponse chat(List<Message> messages, List<Tool> tools) {
+    public String chat(List<Message> messages) {
         try {
-            // ---------- 1. 组装请求体 ----------
-            Map<String, Object> body = new LinkedHashMap<>();
-            body.put("model", model);
-            body.put("messages", buildMessages(messages));
-            if (tools != null && !tools.isEmpty()) {
-                body.put("tools", buildToolDefs(tools));
-            }
+            String requestJson = mapper.writeValueAsString(buildBody(messages, false));
 
-            String requestJson = mapper.writeValueAsString(body);
+            HttpResponse<String> response = http.send(
+                    buildRequest(requestJson),
+                    HttpResponse.BodyHandlers.ofString());
 
-            // ---------- 2. 发 HTTP 请求 ----------
-            HttpRequest request = HttpRequest.newBuilder()
-                    .uri(URI.create(baseUrl + "/chat/completions"))
-                    .header("Content-Type", "application/json")
-                    .header("Authorization", "Bearer " + apiKey)
-                    .timeout(Duration.ofMinutes(2))
-                    .POST(HttpRequest.BodyPublishers.ofString(requestJson))
-                    .build();
-
-            HttpResponse<String> response = http.send(request, HttpResponse.BodyHandlers.ofString());
-
-            // ---------- 3. 检查状态码 ----------
             if (response.statusCode() != 200) {
                 throw new RuntimeException(
                         "模型接口返回错误 " + response.statusCode() + "：" + response.body());
             }
 
-            // ---------- 4. 解析回复 ----------
-            return parseResponse(response.body());
+            JsonNode root = mapper.readTree(response.body());
+            JsonNode contentNode = root.path("choices").path(0).path("message").path("content");
+            if (contentNode.isMissingNode()) {
+                throw new RuntimeException("返回结果里找不到 choices[0].message.content：" + response.body());
+            }
+            return contentNode.asText();
 
         } catch (RuntimeException e) {
             throw e;
@@ -86,166 +79,88 @@ public class OpenAiCompatibleClient implements LlmClient {
         }
     }
 
-    // ==================== 请求组装 ====================
-
-    /** 把 Message 列表转成接口要求的 messages 数组 */
-    private List<Map<String, Object>> buildMessages(List<Message> messages) {
-        List<Map<String, Object>> result = new ArrayList<>();
-
-        for (Message m : messages) {
-            Map<String, Object> item = new LinkedHashMap<>();
-            item.put("role", m.role());
-
-            if (m.content() != null) {
-                item.put("content", m.content());
-            }
-
-            // assistant 申请工具调用时，要按 OpenAI 格式原样带回
-            if (m.toolCalls() != null && !m.toolCalls().isEmpty()) {
-                List<Map<String, Object>> tcs = new ArrayList<>();
-                for (ToolCall tc : m.toolCalls()) {
-                    Map<String, Object> fn = new LinkedHashMap<>();
-                    fn.put("name", tc.name());
-                    fn.put("arguments", tc.arguments());
-
-                    Map<String, Object> tcMap = new LinkedHashMap<>();
-                    tcMap.put("id", tc.id());
-                    tcMap.put("type", "function");
-                    tcMap.put("function", fn);
-                    tcs.add(tcMap);
-                }
-                item.put("tool_calls", tcs);
-            }
-
-            // tool 消息必须带 tool_call_id，模型才知道这是哪次调用的结果
-            if (m.toolCallId() != null) {
-                item.put("tool_call_id", m.toolCallId());
-            }
-
-            result.add(item);
-        }
-
-        return result;
-    }
-
-    /** 把 Tool 列表转成接口要求的 tools 数组（JSON Schema） */
-    private List<Map<String, Object>> buildToolDefs(List<Tool> tools) {
-        List<Map<String, Object>> defs = new ArrayList<>();
-
-        for (Tool t : tools) {
-            Map<String, Object> fn = new LinkedHashMap<>();
-            fn.put("name", t.name());
-            fn.put("description", t.description());
-            fn.put("parameters", t.inputSchema());
-
-            Map<String, Object> def = new LinkedHashMap<>();
-            def.put("type", "function");
-            def.put("function", fn);
-            defs.add(def);
-        }
-
-        return defs;
-    }
-
-    // ==================== 响应解析 ====================
-
-    private LlmResponse parseResponse(String body) throws Exception {
-        JsonNode root = mapper.readTree(body);
-        JsonNode messageNode = root.path("choices").path(0).path("message");
-        if (messageNode.isMissingNode()) {
-            throw new RuntimeException("返回结果里缺少 choices[0].message：" + body);
-        }
-
-        // content 可能为 null（当模型只想调用工具时）
-        String content = null;
-        JsonNode contentNode = messageNode.path("content");
-        if (!contentNode.isMissingNode() && !contentNode.isNull()) {
-            content = contentNode.asText();
-        }
-
-        // 解析 tool_calls
-        List<ToolCall> toolCalls = new ArrayList<>();
-        JsonNode tcsNode = messageNode.path("tool_calls");
-        if (tcsNode.isArray()) {
-            for (JsonNode tc : tcsNode) {
-                toolCalls.add(new ToolCall(
-                        tc.path("id").asText(),
-                        tc.path("function").path("name").asText(),
-                        tc.path("function").path("arguments").asText()
-                ));
-            }
-        }
-
-        return new LlmResponse(content, toolCalls);
-    }
-
-    // ==================== 流式调用 ====================
-
-    /**
-     * 流式调用：接口以 SSE（Server-Sent Events）形式一小段一小段返回内容。
-     *
-     * <p>SSE 的每一行长这样：
-     * <pre>data: {"choices":[{"delta":{"content":"你"}}]}</pre>
-     * 最后一行是 {@code data: [DONE]}。
-     *
-     * <p>我们逐行读出，把 {@code delta.content} 交给回调。
-     */
+    // ================================================================
+    // 流式（SSE）
+    // ================================================================
     @Override
     public void chatStream(List<Message> messages, Consumer<String> onToken) {
         try {
-            Map<String, Object> body = new LinkedHashMap<>();
-            body.put("model", model);
-            body.put("messages", buildMessages(messages));
-            body.put("stream", true);   // ★ 关键开关
+            String requestJson = mapper.writeValueAsString(buildBody(messages, true));
 
-            String requestJson = mapper.writeValueAsString(body);
-
-            HttpRequest request = HttpRequest.newBuilder()
-                    .uri(URI.create(baseUrl + "/chat/completions"))
-                    .header("Content-Type", "application/json")
-                    .header("Authorization", "Bearer " + apiKey)
-                    .timeout(Duration.ofMinutes(2))
-                    .POST(HttpRequest.BodyPublishers.ofString(requestJson))
-                    .build();
-
-            // ofLines：把响应体当"可逐行读取的流"，边到边处理
-            HttpResponse<Stream<String>> response =
-                    http.send(request, HttpResponse.BodyHandlers.ofLines());
+            // ofLines() 会把响应体按行变成一个 Stream，正好适合读 SSE
+            HttpResponse<Stream<String>> response = http.send(
+                    buildRequest(requestJson),
+                    HttpResponse.BodyHandlers.ofLines());
 
             if (response.statusCode() != 200) {
-                throw new RuntimeException("模型接口返回错误 " + response.statusCode());
+                String error = response.body().collect(Collectors.joining("\n"));
+                throw new RuntimeException(
+                        "模型接口返回错误 " + response.statusCode() + "：" + error);
             }
 
-            try (Stream<String> lines = response.body()) {
-                lines.forEach(line -> handleSseLine(line, onToken));
-            }
+            response.body().forEach(line -> {
+                // SSE 每行长这样：data: {...}
+                // 空行、注释行直接跳过
+                if (!line.startsWith("data:")) {
+                    return;
+                }
+
+                String data = line.substring("data:".length()).trim();
+                if (data.isEmpty() || data.equals("[DONE]")) {
+                    return;
+                }
+
+                try {
+                    JsonNode node = mapper.readTree(data);
+                    // 流式返回的文本在 choices[0].delta.content
+                    String piece = node.path("choices").path(0).path("delta").path("content").asText("");
+                    if (!piece.isEmpty()) {
+                        onToken.accept(piece);
+                    }
+                } catch (Exception e) {
+                    throw new RuntimeException("解析流式数据失败：" + data, e);
+                }
+            });
 
         } catch (RuntimeException e) {
             throw e;
         } catch (Exception e) {
-            throw new RuntimeException("流式调用失败", e);
+            throw new RuntimeException("流式调用模型失败", e);
         }
     }
 
-    /** 解析一行 SSE 数据 */
-    private void handleSseLine(String line, Consumer<String> onToken) {
-        if (line == null || !line.startsWith("data:")) {
-            return;
-        }
+    // ================================================================
+    // 组装请求（两种方式共用）
+    // ================================================================
 
-        String data = line.substring("data:".length()).trim();
-        if (data.isEmpty() || "[DONE]".equals(data)) {
-            return;
-        }
+    /** 组装请求体。{@code stream=true} 时让服务端走流式。 */
+    private Map<String, Object> buildBody(List<Message> messages, boolean stream) {
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("model", model);
 
-        try {
-            JsonNode node = mapper.readTree(data);
-            JsonNode delta = node.path("choices").path(0).path("delta").path("content");
-            if (!delta.isMissingNode() && !delta.isNull()) {
-                onToken.accept(delta.asText());
-            }
-        } catch (Exception ignored) {
-            // 有些行不是 JSON（比如心跳行），直接忽略
+        List<Map<String, String>> msgs = new ArrayList<>();
+        for (Message m : messages) {
+            Map<String, String> item = new LinkedHashMap<>();
+            item.put("role", m.role());
+            item.put("content", m.content());
+            msgs.add(item);
         }
+        body.put("messages", msgs);
+
+        if (stream) {
+            body.put("stream", true);
+        }
+        return body;
+    }
+
+    /** 组装 HTTP 请求。 */
+    private HttpRequest buildRequest(String requestJson) {
+        return HttpRequest.newBuilder()
+                .uri(URI.create(baseUrl + "/chat/completions"))
+                .header("Content-Type", "application/json")
+                .header("Authorization", "Bearer " + apiKey)
+                .timeout(Duration.ofMinutes(2))
+                .POST(HttpRequest.BodyPublishers.ofString(requestJson))
+                .build();
     }
 }
