@@ -1,5 +1,6 @@
 package com.nekoagent;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.nekoagent.llm.LlmClient;
 import com.nekoagent.llm.LlmResponse;
 import com.nekoagent.llm.Message;
@@ -8,21 +9,34 @@ import com.nekoagent.llm.ToolCall;
 import com.nekoagent.tool.ReadFileTool;
 import com.nekoagent.tool.Tool;
 
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 
 /**
- * 第 2 周 · 第 1 步：让模型「申请」调用工具。
+ * 第 2 周 · 第 2 步：走完工具调用闭环，并包成 Agent 循环。
  *
- * <p>这一步只观察、不执行。你会看到模型不再直接回答，
- * 而是说："我要调用 read_file，参数是 ..."。
+ * <h2>这就是 Agent 的本体</h2>
+ * <pre>
+ * while (true) {
+ *     模型回复 = 调用模型(历史消息, 工具清单)
+ *     if (模型不想要工具) { 输出答案; break; }      ← 终点
+ *     把模型申请的工具调用记进历史
+ *     对每个申请：执行工具 → 把结果记进历史
+ * }
+ * </pre>
  *
- * <p>理解这一点，是理解 Agent 的钥匙：
- * <b>模型没有手，它只会申请；手是你给的。</b>
+ * <p>模型负责"想"，你负责"做"。这个循环就是 harness 的心脏。
  */
 public class Main {
 
-    public static void main(String[] args) {
-        // ---------- 读取配置 ----------
+    private static final ObjectMapper MAPPER = new ObjectMapper();
+
+    /** 防止模型陷入死循环烧钱——这就是最原始的「预算熔断」 */
+    private static final int MAX_STEPS = 10;
+
+    public static void main(String[] args) throws Exception {
+        // ---------- 配置 ----------
         String apiKey = AppConfig.get("AGENT_API_KEY", null);
         if (apiKey == null || apiKey.isBlank()) {
             System.err.println("❌ 没有找到 API Key（环境变量或 application.properties）");
@@ -32,37 +46,70 @@ public class Main {
         String model = AppConfig.get("AGENT_MODEL", "deepseek-chat");
 
         LlmClient client = new OpenAiCompatibleClient(baseUrl, apiKey, model);
-
-        // ---------- 注册可用工具 ----------
         List<Tool> tools = List.of(new ReadFileTool());
 
-        // ---------- 给一个「必须用工具」才能完成的任务 ----------
-        Message systemMsg = Message.system(
-                "你是一个助手。当需要了解文件内容时，必须调用工具读取，不允许猜测。");
-        Message userMsg = Message.user(
-                "请读取 E:\\project\\agent-harness\\README.md，然后告诉我这个项目是做什么的。");
+        // ---------- 对话历史（Agent 的"记忆"） ----------
+        List<Message> messages = new ArrayList<>();
+        messages.add(Message.system(
+                "你是一个助手。当需要了解文件内容时，必须调用工具读取，不允许猜测。"));
+        messages.add(Message.user(
+                "请分别读取 E:\\project\\agent-harness\\README.md 和 E:\\project\\agent-harness\\pom.xml，"
+                        + "然后告诉我这个项目是做什么的、用了什么技术栈。"));
 
         System.out.println("→ 模型：" + model);
         System.out.println("→ 工具：" + tools.stream().map(Tool::name).toList());
-        System.out.println("→ 任务：" + userMsg.content());
-        System.out.println("→ 等待模型反应...\n");
+        System.out.println("→ 开始执行\n");
 
-        LlmResponse response = client.chat(List.of(systemMsg, userMsg), tools);
+        // ==================== Agent 循环 ====================
+        for (int step = 1; step <= MAX_STEPS; step++) {
+            System.out.println("---------- 第 " + step + " 轮 ----------");
 
-        // ---------- 关键：看模型要什么 ----------
-        if (response.wantsTools()) {
-            System.out.println("★ 模型申请调用工具（它没有直接回答，而是要求先读文件）：");
-            for (ToolCall tc : response.toolCalls()) {
-                System.out.println("   → 工具：" + tc.name());
-                System.out.println("     编号：" + tc.id());
-                System.out.println("     参数：" + tc.arguments());
+            LlmResponse response = client.chat(messages, tools);
+
+            // 情况 A：模型不再要工具 → 任务结束
+            if (!response.wantsTools()) {
+                System.out.println("模型最终回答：");
+                System.out.println(response.content());
+                return;
             }
-            System.out.println();
-            System.out.println("【本步只观察，不执行】");
-            System.out.println("下一步：我们真正执行它，并把结果回传给模型。");
-        } else {
-            System.out.println("模型直接回答了：");
-            System.out.println(response.content());
+
+            // 情况 B：模型申请工具 → 先把它的申请记进历史
+            messages.add(new Message("assistant", response.content(), response.toolCalls(), null));
+
+            // 逐个执行
+            for (ToolCall tc : response.toolCalls()) {
+                System.out.println("[申请] " + tc.name() + "  参数：" + tc.arguments());
+
+                String result;
+                try {
+                    Tool tool = findTool(tools, tc.name());
+                    @SuppressWarnings("unchecked")
+                    Map<String, Object> toolArgs = MAPPER.readValue(tc.arguments(), Map.class);
+                    result = tool.execute(toolArgs);
+                } catch (Exception e) {
+                    // ★ 关键：工具失败也要回传，让模型自己决定下一步
+                    result = "工具执行失败：" + e.getMessage();
+                }
+
+                System.out.println("[结果] " + preview(result));
+                // 把结果记进历史，交给下一轮模型
+                messages.add(Message.tool(tc.id(), result));
+            }
         }
+
+        System.out.println("⚠️ 达到最大轮数 " + MAX_STEPS + "，强制停止（防死循环）");
+    }
+
+    private static Tool findTool(List<Tool> tools, String name) {
+        return tools.stream()
+                .filter(t -> t.name().equals(name))
+                .findFirst()
+                .orElseThrow(() -> new RuntimeException("未知工具：" + name));
+    }
+
+    /** 把结果压成一行，方便在控制台观察 */
+    private static String preview(String s) {
+        String oneLine = s.replace("\n", " ").replace("\r", "");
+        return oneLine.length() > 120 ? oneLine.substring(0, 120) + "..." : oneLine;
     }
 }
