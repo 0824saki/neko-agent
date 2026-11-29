@@ -1,77 +1,115 @@
 package com.nekoagent;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.nekoagent.llm.LlmClient;
+import com.nekoagent.llm.LlmResponse;
 import com.nekoagent.llm.Message;
 import com.nekoagent.llm.OpenAiCompatibleClient;
+import com.nekoagent.llm.ToolCall;
+import com.nekoagent.tool.ReadFileTool;
+import com.nekoagent.tool.Tool;
 
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 
 /**
- * 第 2 天：流式输出。
+ * 第 2 周 · 第 2 步：走完工具调用闭环，并包成 Agent 循环。
  *
- * <p>同一个问题，用两种方式各问一次，直观对比：
- * <ul>
- *   <li>方式一（非流式）：等全部生成完，一次性出现，耗时 = 首字出现的时刻</li>
- *   <li>方式二（流式）：逐 token 出现，首 token 延迟远小于总耗时</li>
- * </ul>
+ * <h2>这就是 Agent 的本体</h2>
+ * <pre>
+ * while (true) {
+ *     模型回复 = 调用模型(历史消息, 工具清单)
+ *     if (模型不想要工具) { 输出答案; break; }      ← 终点
+ *     把模型申请的工具调用记进历史
+ *     对每个申请：执行工具 → 把结果记进历史
+ * }
+ * </pre>
+ *
+ * <p>模型负责"想"，你负责"做"。这个循环就是 harness 的心脏。
  */
 public class Main {
 
-    public static void main(String[] args) {
-        // ---------- 读取配置 ----------
+    private static final ObjectMapper MAPPER = new ObjectMapper();
+
+    /** 防止模型陷入死循环烧钱——这就是最原始的「预算熔断」 */
+    private static final int MAX_STEPS = 10;
+
+    public static void main(String[] args) throws Exception {
+        // ---------- 配置 ----------
         String apiKey = AppConfig.get("AGENT_API_KEY", null);
         if (apiKey == null || apiKey.isBlank()) {
-            System.err.println("❌ 没有找到 API Key，请任选一种方式配置：");
-            System.err.println("   1) 环境变量 AGENT_API_KEY");
-            System.err.println("   2) src/main/resources/application.properties 里的 AGENT_API_KEY");
+            System.err.println("❌ 没有找到 API Key（环境变量或 application.properties）");
             return;
         }
-
         String baseUrl = AppConfig.get("AGENT_BASE_URL", "https://api.deepseek.com");
         String model = AppConfig.get("AGENT_MODEL", "deepseek-chat");
 
-        System.out.println("→ 使用的模型：" + model + " @" + baseUrl);
-
         LlmClient client = new OpenAiCompatibleClient(baseUrl, apiKey, model);
+        List<Tool> tools = List.of(new ReadFileTool());
 
-        // 用稍长一点的问题，让流式效果更明显
-        List<Message> messages = List.of(
-                Message.system("你是一个简洁的助手。"),
-                Message.user("用三句话解释什么是 Agent Harness。")
-        );
+        // ---------- 对话历史（Agent 的"记忆"） ----------
+        List<Message> messages = new ArrayList<>();
+        messages.add(Message.system(
+                "你是一个助手。当需要了解文件内容时，必须调用工具读取，不允许猜测。"));
+        messages.add(Message.user(
+                "请分别读取 E:\\project\\agent-harness\\README.md 和 E:\\project\\agent-harness\\pom.xml，"
+                        + "然后告诉我这个项目是做什么的、用了什么技术栈。"));
 
-        // ================================================================
-        // 方式一：非流式
-        // ================================================================
-        System.out.println();
-        System.out.println("=== 方式一：非流式（等全部说完再显示）===");
-        long t1 = System.currentTimeMillis();
-        String reply = client.chat(messages);
-        long total1 = System.currentTimeMillis() - t1;
+        System.out.println("→ 模型：" + model);
+        System.out.println("→ 工具：" + tools.stream().map(Tool::name).toList());
+        System.out.println("→ 开始执行\n");
 
-        System.out.println(reply);
-        System.out.println("[总耗时 " + total1 + "ms —— 全部文字在最后一刻才出现]");
+        // ==================== Agent 循环 ====================
+        for (int step = 1; step <= MAX_STEPS; step++) {
+            System.out.println("---------- 第 " + step + " 轮 ----------");
 
-        // ================================================================
-        // 方式二：流式
-        // ================================================================
-        System.out.println();
-        System.out.println("=== 方式二：流式（逐 token 出现）===");
-        long t2 = System.currentTimeMillis();
-        // lambda 里不能改局部变量，所以用单元素数组保存首个 token 的时刻
-        long[] firstTokenAt = {-1};
+            LlmResponse response = client.chat(messages, tools);
 
-        client.chatStream(messages, piece -> {
-            if (firstTokenAt[0] < 0) {
-                firstTokenAt[0] = System.currentTimeMillis();
+            // 情况 A：模型不再要工具 → 任务结束
+            if (!response.wantsTools()) {
+                System.out.println("模型最终回答：");
+                System.out.println(response.content());
+                return;
             }
-            System.out.print(piece);
-            System.out.flush();   // 关键：立刻刷出来，否则会被缓冲
-        });
 
-        long total2 = System.currentTimeMillis() - t2;
-        System.out.println();
-        System.out.println("[首 token 延迟 " + (firstTokenAt[0] - t2) + "ms，总耗时 " + total2 + "ms]");
-        System.out.println("    ↑ 这个数字很小，就是流式的价值");
+            // 情况 B：模型申请工具 → 先把它的申请记进历史
+            messages.add(new Message("assistant", response.content(), response.toolCalls(), null));
+
+            // 逐个执行
+            for (ToolCall tc : response.toolCalls()) {
+                System.out.println("[申请] " + tc.name() + "  参数：" + tc.arguments());
+
+                String result;
+                try {
+                    Tool tool = findTool(tools, tc.name());
+                    @SuppressWarnings("unchecked")
+                    Map<String, Object> toolArgs = MAPPER.readValue(tc.arguments(), Map.class);
+                    result = tool.execute(toolArgs);
+                } catch (Exception e) {
+                    // ★ 关键：工具失败也要回传，让模型自己决定下一步
+                    result = "工具执行失败：" + e.getMessage();
+                }
+
+                System.out.println("[结果] " + preview(result));
+                // 把结果记进历史，交给下一轮模型
+                messages.add(Message.tool(tc.id(), result));
+            }
+        }
+
+        System.out.println("⚠️ 达到最大轮数 " + MAX_STEPS + "，强制停止（防死循环）");
+    }
+
+    private static Tool findTool(List<Tool> tools, String name) {
+        return tools.stream()
+                .filter(t -> t.name().equals(name))
+                .findFirst()
+                .orElseThrow(() -> new RuntimeException("未知工具：" + name));
+    }
+
+    /** 把结果压成一行，方便在控制台观察 */
+    private static String preview(String s) {
+        String oneLine = s.replace("\n", " ").replace("\r", "");
+        return oneLine.length() > 120 ? oneLine.substring(0, 120) + "..." : oneLine;
     }
 }

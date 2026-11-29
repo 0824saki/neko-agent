@@ -18,6 +18,8 @@
         <project.reporting.outputEncoding>UTF-8</project.reporting.outputEncoding>
         <maven.compiler.release>17</maven.compiler.release>
         <jackson.version>2.17.2</jackson.version>
+        <!-- 默认入口；可用 -Dexec.mainClass=... 临时切换演示类 -->
+        <exec.mainClass>com.nekoagent.Main</exec.mainClass>
     </properties>
 
     <dependencies>
@@ -43,7 +45,7 @@
                 <artifactId>exec-maven-plugin</artifactId>
                 <version>3.3.0</version>
                 <configuration>
-                    <mainClass>com.nekoagent.Main</mainClass>
+                    <mainClass>${exec.mainClass}</mainClass>
                 </configuration>
             </plugin>
         </plugins>
