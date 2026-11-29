@@ -1,8 +1,8 @@
-package com.agentharness;
+package com.nekoagent;
 
-import com.agentharness.llm.LlmClient;
-import com.agentharness.llm.Message;
-import com.agentharness.llm.OpenAiCompatibleClient;
+import com.nekoagent.llm.LlmClient;
+import com.nekoagent.llm.Message;
+import com.nekoagent.llm.OpenAiCompatibleClient;
 
 import java.util.List;
 

@@ -1,4 +1,4 @@
-# agent-harness
+# neko-agent
 
 自研 Agent Harness —— 一个能自己改代码的 Agent 的内核。
 
@@ -36,11 +36,11 @@ $env:AGENT_MODEL    = "deepseek-chat"
 ### 2. 运行
 
 ```powershell
-cd E:\project\agent-harness
+cd E:\project\neko-agent
 mvn -q compile exec:java
 ```
 
-或者在 IDEA 里直接运行 `com.agentharness.Main` 的 `main` 方法。
+或者在 IDEA 里直接运行 `com.nekoagent.Main` 的 `main` 方法。
 
 ### 3. 你要观察什么
 
@@ -56,9 +56,9 @@ mvn -q compile exec:java
 ## 项目结构
 
 ```
-agent-harness/
+neko-agent/
 ├── pom.xml
-├── src/main/java/com/agentharness/
+├── src/main/java/com/nekoagent/
 │   ├── Main.java                       # 入口：第 1 天的小实验
 │   └── llm/
 │       ├── Message.java                # 一条消息（role + content）
