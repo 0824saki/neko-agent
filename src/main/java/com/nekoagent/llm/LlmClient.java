@@ -30,4 +30,13 @@ public interface LlmClient {
         LlmResponse resp = chat(messages, List.of());
         return resp.content() == null ? "" : resp.content();
     }
+
+    /**
+     * 流式对话：模型每生成一小段，就通过 onToken 回调一次。
+     *
+     * <p>默认实现退化为"一次性返回"，子类可以覆盖为真正的流式。
+     */
+    default void chatStream(List<Message> messages, java.util.function.Consumer<String> onToken) {
+        onToken.accept(chat(messages));
+    }
 }

@@ -13,6 +13,8 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Consumer;
+import java.util.stream.Stream;
 
 /**
  * 调用「OpenAI 兼容」接口的客户端。
@@ -175,5 +177,75 @@ public class OpenAiCompatibleClient implements LlmClient {
         }
 
         return new LlmResponse(content, toolCalls);
+    }
+
+    // ==================== 流式调用 ====================
+
+    /**
+     * 流式调用：接口以 SSE（Server-Sent Events）形式一小段一小段返回内容。
+     *
+     * <p>SSE 的每一行长这样：
+     * <pre>data: {"choices":[{"delta":{"content":"你"}}]}</pre>
+     * 最后一行是 {@code data: [DONE]}。
+     *
+     * <p>我们逐行读出，把 {@code delta.content} 交给回调。
+     */
+    @Override
+    public void chatStream(List<Message> messages, Consumer<String> onToken) {
+        try {
+            Map<String, Object> body = new LinkedHashMap<>();
+            body.put("model", model);
+            body.put("messages", buildMessages(messages));
+            body.put("stream", true);   // ★ 关键开关
+
+            String requestJson = mapper.writeValueAsString(body);
+
+            HttpRequest request = HttpRequest.newBuilder()
+                    .uri(URI.create(baseUrl + "/chat/completions"))
+                    .header("Content-Type", "application/json")
+                    .header("Authorization", "Bearer " + apiKey)
+                    .timeout(Duration.ofMinutes(2))
+                    .POST(HttpRequest.BodyPublishers.ofString(requestJson))
+                    .build();
+
+            // ofLines：把响应体当"可逐行读取的流"，边到边处理
+            HttpResponse<Stream<String>> response =
+                    http.send(request, HttpResponse.BodyHandlers.ofLines());
+
+            if (response.statusCode() != 200) {
+                throw new RuntimeException("模型接口返回错误 " + response.statusCode());
+            }
+
+            try (Stream<String> lines = response.body()) {
+                lines.forEach(line -> handleSseLine(line, onToken));
+            }
+
+        } catch (RuntimeException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new RuntimeException("流式调用失败", e);
+        }
+    }
+
+    /** 解析一行 SSE 数据 */
+    private void handleSseLine(String line, Consumer<String> onToken) {
+        if (line == null || !line.startsWith("data:")) {
+            return;
+        }
+
+        String data = line.substring("data:".length()).trim();
+        if (data.isEmpty() || "[DONE]".equals(data)) {
+            return;
+        }
+
+        try {
+            JsonNode node = mapper.readTree(data);
+            JsonNode delta = node.path("choices").path(0).path("delta").path("content");
+            if (!delta.isMissingNode() && !delta.isNull()) {
+                onToken.accept(delta.asText());
+            }
+        } catch (Exception ignored) {
+            // 有些行不是 JSON（比如心跳行），直接忽略
+        }
     }
 }
