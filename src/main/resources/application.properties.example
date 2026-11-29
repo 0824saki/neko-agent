@@ -1,0 +1,21 @@
+# ============================================================
+# 配置文件模板
+# ------------------------------------------------------------
+# 使用方法：
+#   1. 把本文件复制一份，命名为 application.properties（同目录）
+#   2. 在 application.properties 里填入你的真实 API Key
+#
+# application.properties 已被 .gitignore 忽略，不会提交到 Git。
+# 本文件（.example）只放占位符，可以安全提交。
+#
+# 优先级：环境变量 > application.properties > 代码默认值
+# ============================================================
+
+# 必填：模型 API Key
+AGENT_API_KEY=sk-在这里填你的key
+
+# 可选：接口地址（默认 DeepSeek）
+AGENT_BASE_URL=https://api.deepseek.com
+
+# 可选：模型名（默认 deepseek-chat）
+AGENT_MODEL=deepseek-chat
